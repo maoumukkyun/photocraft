@@ -402,13 +402,13 @@ fn descendant(doc: &Document, parent: LayerId, name: &str) -> Option<LayerId> {
     walk.iter().find(|(path, _, l)| path.len() > root.len() && path.starts_with(root) && l.name == name).map(|(_, _, l)| l.id)
 }
 
-/// The names of `parent`'s descendants, top to bottom, for choosing a channel's source.
+/// The names of the groups inside `parent`, top to bottom, for choosing a channel's source.
 pub fn descendant_names(doc: &Document, parent: LayerId) -> Vec<String> {
     let walk = doc.walk();
     let Some((root, _, _)) = walk.iter().find(|(_, _, l)| l.id == parent) else { return Vec::new() };
     let mut names: Vec<String> = Vec::new();
     for (path, _, l) in &walk {
-        if path.len() > root.len() && path.starts_with(root) && !names.contains(&l.name) {
+        if l.is_group() && path.len() > root.len() && path.starts_with(root) && !names.contains(&l.name) {
             names.push(l.name.clone());
         }
     }

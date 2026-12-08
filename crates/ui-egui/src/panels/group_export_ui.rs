@@ -109,16 +109,25 @@ fn stored_hotkey(typed: &str) -> String {
     typed.split('+').map(|p| if p.trim().eq_ignore_ascii_case("ctrl") || p.trim().eq_ignore_ascii_case("control") { "Cmd" } else { p.trim() }).collect::<Vec<_>>().join("+")
 }
 
+/// The values a field committed this pass.
+struct Landed {
+    events: Vec<String>,
+}
+
 fn hotkey_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, label: &str, command: &str) {
     let current = crate::input::shortcuts::shortcut_label(app, command).unwrap_or_default();
-    let field = TextField::new(Label::from(label.to_string()), Bind::given(current.clone()))
-        .placeholder(Label::from(tl!("e.g. Ctrl+Shift+E")))
-        .id_salt(("hotkey", command))
-        .show(ui);
-    for event in field.events.iter() {
-        if let Some(value) = event.landed()
-            && *value != current
-        {
+    let mut events = Vec::new();
+    Row::new().show(ui, |ui, _| {
+        Text::new(Label::from(label.to_string())).show(ui);
+        let field = TextField::new(Label::from(label.to_string()), Bind::given(current.clone()))
+            .placeholder(Label::from(tl!("e.g. Ctrl+Shift+E")))
+            .id_salt(("hotkey", command))
+            .show(ui);
+        events = field.events.iter().filter_map(|e| e.landed().cloned()).collect();
+    });
+    let field = Landed { events };
+    for value in &field.events {
+        if *value != current {
             let key = stored_hotkey(value);
             match app.run("edit.keyboardShortcuts", json!({"set": {command: key}})) {
                 Ok(_) => {
@@ -184,14 +193,17 @@ fn target_block(app: &mut PhotocraftApp, ui: &mut egui::Ui, row: &Shown, formats
                 shown.push(Entry::new(current.clone(), format!("{current} ({})", tl!("missing"))));
             }
             let label = key.to_uppercase();
-            let picked = Select::new(label.clone(), Bind::given(current.clone()), &shown).id_salt(("channel", i)).show(ui);
-            if let Some(v) = picked.value().cloned()
-                && v != current
-            {
-                let _ = app.run(SET, json!({"layer": id, "channels": {*key: v}}));
-            }
+            Row::new().show(ui, |ui, _| {
+                Text::new(Label::from(label.clone())).show(ui);
+                let picked = Select::new(label.clone(), Bind::given(current.clone()), &shown).id_salt(("channel", i)).show(ui);
+                if let Some(v) = picked.value().cloned()
+                    && v != current
+                {
+                    let _ = app.run(SET, json!({"layer": id, "channels": {*key: v}}));
+                }
+            });
         }
-        Text::new(Label::from(tl!("Each channel takes the brightness of its layer over black; none = 0 (A: opaque)."))).role(TypeRole::Caption).show(ui);
+        Text::new(Label::from(tl!("Each channel takes the brightness of a group inside this one, over black; none = 0 (A: opaque)."))).role(TypeRole::Caption).show(ui);
     }
     Row::new().show(ui, |ui, _| {
         let folder = TextField::new(Label::from(tl!("Folder")), Bind::given(t.folder.clone()))
