@@ -1,0 +1,37 @@
+name: Group Export Windows build
+
+# Builds the desktop app and the CLI for 64-bit Windows from this fork's group-export branch and
+# keeps them as a downloadable artifact. Nothing is signed or released.
+on:
+  push:
+    branches: [group-export]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fonts for the Japanese interface
+        uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          ref: cc9269cd8d8258785dac603fba3122e5d2556795
+          path: craft-fonts
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        shell: bash
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+        run: cargo build --release --locked -p photocraft -p photocraft-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: photocraft-group-export-windows-x64
+          path: |
+            target/release/photocraft.exe
+            target/release/photocraft-cli.exe
+          if-no-files-found: error

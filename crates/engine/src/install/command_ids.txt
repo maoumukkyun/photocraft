@@ -779,6 +779,9 @@ layer.layerContentOptions
 layer.quickExportAsPng
 layer.exportAs
 layer.setLabelColor
+layer.groupExport.set
+layer.groupExport.list
+file.export.groupExport
 layer.copyCSS
 layer.xmpMetadata
 image.rotation.arbitrary

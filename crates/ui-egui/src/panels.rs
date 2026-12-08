@@ -36,6 +36,7 @@ pub(crate) mod color;
 pub mod color_hud;
 pub mod color_panel_ui;
 pub mod comps_ui;
+pub(crate) mod group_export_ui;
 pub mod doc_props_ui;
 pub mod histogram_panel;
 pub(crate) mod history;

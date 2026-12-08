@@ -238,6 +238,7 @@ pub(crate) static PANELS: &[PanelEntry] = &[
     floating("gradientEditor", || tl!("Gradient Editor").to_string(), "blend", [520.0, 440.0], |app, ui| scrolled(app, ui, crate::gradient_ui::editor::show)),
     floating("measurementLog", || tl!("Measurement Log").to_string(), "ruler", [620.0, 320.0], crate::tools::analysis::log_panel::body),
     floating("notes", || tl!("Notes").to_string(), "square_plus", [260.0, 300.0], |app, ui| scrolled(app, ui, crate::tools::analysis::notes_panel::body)),
+    floating("groupExport", || tl!("Group Export").to_string(), "file_output", [340.0, 420.0], |app, ui| scrolled(app, ui, super::group_export_ui::panel)),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, craft::ui::contract::CommandSet)]

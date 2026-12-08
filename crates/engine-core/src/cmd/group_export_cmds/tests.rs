@@ -1,0 +1,141 @@
+use super::*;
+
+/// Another app's data in the same layer packet, which our settings must leave as it was.
+const FOREIGN: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:app="http://example.com/app/1.0/"><app:arc>120</app:arc></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("pc-group-export-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A 40 × 30 transparent document with two groups, each holding a pixel layer that fills a
+/// different corner, and a loose red layer over everything. Returns the two groups' ids.
+fn two_groups(s: &mut Session) -> (LayerId, LayerId) {
+    s.execute("file.new", json!({"width": 40, "height": 30, "depth": 8, "mode": "rgb", "background": "transparent"})).unwrap();
+    let fmt = s.active().unwrap().doc.pixel_format();
+    let filled = |name: &str, rect: photocraft_geom::Rect, rgba: [f32; 4]| {
+        let mut l = Layer::raster(name, fmt);
+        let surf = l.surface_mut().unwrap();
+        let data: Vec<f32> = (0..rect.width() * rect.height()).flat_map(|_| photocraft_raster::from_rgba(&fmt, rgba)).collect();
+        surf.write_region(rect, &data);
+        l
+    };
+    let a = Layer::group("Albedo", vec![filled("a", photocraft_geom::Rect::new(0, 0, 10, 10), [0.0, 1.0, 0.0, 1.0])]);
+    let b = Layer::group("Rough ness", vec![filled("b", photocraft_geom::Rect::new(30, 20, 40, 30), [0.0, 0.0, 1.0, 1.0])]);
+    let (ia, ib) = (a.id, b.id);
+    let loose = filled("loose", photocraft_geom::Rect::new(0, 0, 40, 30), [1.0, 0.0, 0.0, 1.0]);
+    s.edit("setup", move |doc, _| {
+        doc.layers = vec![a, b, loose].into();
+        Ok(())
+    })
+    .unwrap();
+    (ia, ib)
+}
+
+#[test]
+fn settings_keep_another_apps_xmp_and_come_out_as_they_went_in() {
+    let t = Target { enabled: false, name: "T_{doc} & 'q'".into(), folder: "Tex/Out".into(), format: "tga".into() };
+    let x = write(Some(FOREIGN), Some(&t)).unwrap();
+    assert_eq!(read(Some(&x)), Some(t.clone()));
+    assert!(x.contains("<app:arc>120</app:arc>"), "{x}");
+    // Writing again replaces ours instead of adding a second description.
+    let t2 = Target { format: "png".into(), ..t };
+    let x2 = write(Some(&x), Some(&t2)).unwrap();
+    assert_eq!(x2.matches(NS).count(), 1);
+    assert_eq!(read(Some(&x2)), Some(t2));
+    // Clearing gives the other app's packet back; a packet that held only ours goes away.
+    let cleared = write(Some(&x2), None).unwrap();
+    assert!(read(Some(&cleared)).is_none() && cleared.contains("<app:arc>120</app:arc>"));
+    let only_ours = write(None, Some(&Target::default())).unwrap();
+    assert_eq!(write(Some(&only_ours), None), None);
+}
+
+#[test]
+fn set_is_one_undoable_step_and_refuses_bad_values() {
+    let mut s = crate::session();
+    let (a, _) = two_groups(&mut s);
+    let r = s.execute(SET, json!({"layer": a.0, "folder": "Textures", "format": "TGA"})).unwrap();
+    assert_eq!(r["settings"]["format"], "tga");
+    assert_eq!(r["settings"]["name"], DEFAULT_NAME, "unset fields start from the defaults");
+    let again = s.execute(SET, json!({"layer": a.0, "folder": "Textures"})).unwrap();
+    assert_eq!(again["changed"], false);
+    for bad in [json!({"layer": a.0, "format": "bmp"}), json!({"layer": a.0, "name": "sub/dir"}), json!({"layer": a.0, "name": "  "})] {
+        assert!(s.execute(SET, bad.clone()).is_err(), "{bad}");
+    }
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(read(s.active().unwrap().doc.layer(a).unwrap().xmp.as_deref()).is_none(), "undo removes the settings");
+}
+
+#[test]
+fn export_writes_each_group_alone_over_the_full_canvas_into_its_folder() {
+    let dir = temp_dir("write");
+    let mut s = crate::session();
+    let (a, b) = two_groups(&mut s);
+    s.active_mut().unwrap().path = Some(dir.join("rock.psd").to_string_lossy().into());
+    s.execute(SET, json!({"layer": a.0, "name": "T_{doc}_D", "folder": "Textures", "format": "png"})).unwrap();
+    s.execute(SET, json!({"layer": b.0, "folder": "", "format": "tga"})).unwrap();
+    let r = s.execute(RUN, json!({})).unwrap();
+    assert_eq!(r["errors"], json!([]));
+    let png = dir.join("Textures").join("T_rock_D.png");
+    let tga = dir.join("rock_Rough ness.tga");
+    for (path, at, want) in [(&png, (2, 2), [0.0, 1.0, 0.0, 1.0]), (&tga, (35, 25), [0.0, 0.0, 1.0, 1.0])] {
+        let mut out = photocraft_io::import(&path.to_string_lossy(), &std::fs::read(path).unwrap()).unwrap().document;
+        // A Targa opens with its alpha as a channel; read it back as transparency.
+        photocraft_io::tga_alpha_channel_to_transparency(&mut out);
+        assert_eq!(out.size, s.active().unwrap().doc.size, "{path:?} covers the whole canvas");
+        let flat = photocraft_compose::render(&out, out.bounds());
+        let px = |x: usize, y: usize| flat.px[y * out.size.width as usize + x];
+        assert_eq!(px(at.0, at.1), want, "{path:?} holds its group");
+        // The loose red layer and the other group are not in the file.
+        assert!(px(20, 15)[3] < 1e-3, "{path:?} shows only its group: {:?} {:?}", px(20, 15), out.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>());
+    }
+    // A disabled target is skipped by Export All but written when named.
+    s.execute(SET, json!({"layer": b.0, "enabled": false})).unwrap();
+    let r = s.execute(RUN, json!({"dryRun": true})).unwrap();
+    assert_eq!(r["files"].as_array().unwrap().len(), 1);
+    let r = s.execute(RUN, json!({"layers": [b.0], "dryRun": true})).unwrap();
+    assert_eq!(r["files"][0]["layer"], b.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unsaved_document_reports_a_relative_folder_and_still_writes_an_absolute_one() {
+    let dir = temp_dir("unsaved");
+    let mut s = crate::session();
+    let (a, b) = two_groups(&mut s);
+    s.execute(SET, json!({"layer": a.0, "folder": "Textures"})).unwrap();
+    s.execute(SET, json!({"layer": b.0, "folder": dir.to_string_lossy(), "name": "{layer}"})).unwrap();
+    let r = s.execute(RUN, json!({})).unwrap();
+    assert_eq!(r["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(r["errors"][0]["layer"], a.0);
+    assert!(dir.join("Rough ness.png").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn settings_survive_saving_and_reopening_the_psd() {
+    let dir = temp_dir("psd");
+    let mut s = crate::session();
+    let (a, _) = two_groups(&mut s);
+    s.execute(SET, json!({"layer": a.0, "name": "T_{doc}_D", "folder": "Textures", "format": "tga"})).unwrap();
+    let doc = s.active().unwrap().doc.clone();
+    let bytes = photocraft_io::export(&doc, "x.psd", &Default::default()).unwrap().bytes;
+    let back = photocraft_io::import("x.psd", &bytes).unwrap().document;
+    let found: Vec<_> = back.walk().into_iter().filter_map(|(_, _, l)| read(l.xmp.as_deref()).map(|t| (l.name.clone(), t))).collect();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0, "Albedo");
+    assert_eq!((found[0].1.name.as_str(), found[0].1.folder.as_str(), found[0].1.format.as_str()), ("T_{doc}_D", "Textures", "tga"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_names_take_the_format_extension_once() {
+    let t = |name: &str, format: &str| Target { name: name.into(), format: format.into(), ..Target::default() };
+    assert_eq!(file_name(&t("{doc}_{layer}", "png"), "C:\\work\\rock.v2.psd", "A/B"), "rock.v2_A_B.png");
+    assert_eq!(file_name(&t("mask.PNG", "png"), "x.psd", "l"), "mask.PNG");
+    assert_eq!(file_name(&t("photo.jpeg", "jpg"), "x.psd", "l"), "photo.jpeg");
+    assert!(resolve_folder("Textures", None).is_none());
+    assert!(resolve_folder("D:\\Exports", None).is_some(), "a Windows drive path is absolute everywhere");
+}

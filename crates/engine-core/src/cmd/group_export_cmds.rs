@@ -1,0 +1,452 @@
+//! Group export: a layer (usually a group) marked for one-click export keeps its file name,
+//! folder and format in the layer's own XMP packet, so the settings travel inside the PSD and
+//! come back when the file is opened again. One command writes every marked layer, each
+//! rendered alone over the full canvas, so the files line up pixel for pixel.
+//!
+//! The settings live in one `rdf:Description` of their own (namespace [`NS`]) whose `settings`
+//! attribute holds them as JSON. The rest of the packet is left as it was.
+
+use std::sync::Arc;
+
+use photocraft_color::BlendMode;
+use photocraft_doc::{Document, Layer, LayerContent, LayerId};
+use photocraft_raster::Surface;
+use serde_json::{Map, Value, json};
+
+use crate::commands::{CommandSpec, layer_param};
+use crate::{EngineError, Result, Session};
+
+const SET: &str = "layer.groupExport.set";
+const LIST: &str = "layer.groupExport.list";
+const RUN: &str = "file.export.groupExport";
+
+/// The namespace of the settings' description. Not a fetchable URL: only a name.
+pub const NS: &str = "urn:photocraft:group-export:1";
+const PREFIX: &str = "pcgx";
+
+/// The formats a target can be written in, by extension, in menu order.
+pub const FORMATS: &[(&str, &str)] = &[("png", "PNG"), ("tga", "TGA"), ("tif", "TIFF"), ("jpg", "JPEG"), ("psd", "PSD")];
+
+/// The file name a new target starts with: the document's name, then the layer's.
+pub const DEFAULT_NAME: &str = "{doc}_{layer}";
+
+fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
+    EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
+}
+
+/// One layer's export settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// Whether Export All writes it.
+    pub enabled: bool,
+    /// The file name, without folder; `{doc}` and `{layer}` are replaced. The extension comes
+    /// from [`Target::format`] unless the name already ends in it.
+    pub name: String,
+    /// Where the file goes: empty for the document's own folder, relative to the document's
+    /// folder, or absolute.
+    pub folder: String,
+    /// The extension of one of [`FORMATS`].
+    pub format: String,
+}
+
+impl Default for Target {
+    fn default() -> Self {
+        Target { enabled: true, name: DEFAULT_NAME.into(), folder: String::new(), format: "png".into() }
+    }
+}
+
+impl Target {
+    pub fn to_json(&self) -> Value {
+        json!({"enabled": self.enabled, "name": self.name, "folder": self.folder, "format": self.format})
+    }
+
+    /// Settings from JSON, any missing field taking its default; an unknown format is refused.
+    fn from_json(v: &Value, cmd: &str) -> Result<Target> {
+        let mut t = Target::default();
+        t.merge(v.as_object().ok_or_else(|| bad(cmd, "settings must be an object"))?, cmd)?;
+        Ok(t)
+    }
+
+    /// Replace the fields `p` names.
+    fn merge(&mut self, p: &Map<String, Value>, cmd: &str) -> Result<()> {
+        if let Some(v) = p.get("enabled") {
+            self.enabled = v.as_bool().ok_or_else(|| bad(cmd, "`enabled` must be true or false"))?;
+        }
+        if let Some(v) = p.get("name") {
+            let name = v.as_str().ok_or_else(|| bad(cmd, "`name` must be text"))?;
+            check_name(name).map_err(|e| bad(cmd, e))?;
+            self.name = name.to_string();
+        }
+        if let Some(v) = p.get("folder") {
+            self.folder = v.as_str().ok_or_else(|| bad(cmd, "`folder` must be text"))?.trim().to_string();
+        }
+        if let Some(v) = p.get("format") {
+            let f = v.as_str().ok_or_else(|| bad(cmd, "`format` must be text"))?.trim().trim_start_matches('.').to_ascii_lowercase();
+            let f = match f.as_str() {
+                "jpeg" => "jpg".to_string(),
+                "tiff" => "tif".to_string(),
+                _ => f,
+            };
+            if !FORMATS.iter().any(|(ext, _)| *ext == f) {
+                let all: Vec<&str> = FORMATS.iter().map(|(ext, _)| *ext).collect();
+                return Err(bad(cmd, format!("`format` must be one of {}", all.join(", "))));
+            }
+            self.format = f;
+        }
+        Ok(())
+    }
+}
+
+/// Characters a file name can't hold on Windows, which is the strictest of the desktops.
+const RESERVED: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+
+/// Whether `name` is a usable file-name template: not blank, no folder separators or reserved
+/// characters, no control characters.
+fn check_name(name: &str) -> std::result::Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("the file name is empty".into());
+    }
+    if let Some(c) = name.chars().find(|c| RESERVED.contains(c) || c.is_control()) {
+        return Err(format!("the file name can't contain {c:?}; choose the folder in the Folder field"));
+    }
+    Ok(())
+}
+
+/// The layer or document name as a file-name part: reserved characters become `_`.
+fn clean(part: &str) -> String {
+    part.chars().map(|c| if RESERVED.contains(&c) || c.is_control() { '_' } else { c }).collect::<String>().trim().to_string()
+}
+
+/// The document's name without its extension.
+pub fn doc_stem(doc_name: &str) -> String {
+    let base = doc_name.rsplit(['/', '\\']).next().unwrap_or(doc_name);
+    match base.rfind('.') {
+        Some(i) if i > 0 => base[..i].to_string(),
+        _ => base.to_string(),
+    }
+}
+
+/// The file name a target writes: tokens replaced, the format's extension added when missing.
+pub fn file_name(t: &Target, doc_name: &str, layer_name: &str) -> String {
+    let stem = t.name.replace("{doc}", &clean(&doc_stem(doc_name))).replace("{layer}", &clean(layer_name));
+    let ext = format!(".{}", t.format);
+    let jpeg_alias = t.format == "jpg" && stem.to_ascii_lowercase().ends_with(".jpeg");
+    let tiff_alias = t.format == "tif" && stem.to_ascii_lowercase().ends_with(".tiff");
+    if stem.to_ascii_lowercase().ends_with(&ext) || jpeg_alias || tiff_alias { stem } else { format!("{stem}{ext}") }
+}
+
+/// The folder a target writes to: `folder` as given when absolute, else beneath the folder of
+/// `doc_path`. `None` when the folder is relative and the document has never been saved.
+pub fn resolve_folder(folder: &str, doc_path: Option<&str>) -> Option<std::path::PathBuf> {
+    let f = std::path::Path::new(folder);
+    if !folder.is_empty() && is_absolute(folder) {
+        return Some(f.to_path_buf());
+    }
+    let base = std::path::Path::new(doc_path?).parent()?.to_path_buf();
+    Some(if folder.is_empty() { base } else { base.join(f) })
+}
+
+/// Absolute on this platform, or a Windows drive or UNC path wherever we run, so a PSD made on
+/// Windows reports its folder sensibly elsewhere too.
+fn is_absolute(folder: &str) -> bool {
+    let b = folder.as_bytes();
+    std::path::Path::new(folder).is_absolute() || folder.starts_with("\\\\") || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+}
+
+// ---------- the settings in the layer's XMP packet ----------
+
+fn xml_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&apos;"),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// Where our description sits in `xmp`: the byte range of the whole element.
+fn our_element(xmp: &str) -> Option<(usize, usize)> {
+    let marker = format!("xmlns:{PREFIX}=\"{NS}\"");
+    let at = xmp.find(&marker)?;
+    let start = xmp[..at].rfind("<rdf:Description")?;
+    let end = at + xmp[at..].find("/>")? + 2;
+    Some((start, end))
+}
+
+/// A layer's settings, if its XMP packet holds ours.
+pub fn read(xmp: Option<&str>) -> Option<Target> {
+    let x = xmp?;
+    let (a, b) = our_element(x)?;
+    let el = &x[a..b];
+    let key = format!("{PREFIX}:settings=\"");
+    let i = el.find(&key)? + key.len();
+    let j = i + el[i..].find('"')?;
+    let v: Value = serde_json::from_str(&xml_unescape(&el[i..j])).ok()?;
+    Target::from_json(&v, SET).ok()
+}
+
+const EMPTY_PACKET_OPEN: &str = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n";
+const EMPTY_PACKET_CLOSE: &str = " </rdf:RDF>\n</x:xmpmeta>";
+
+/// `xmp` with our settings replaced by `t` (or removed for `None`). `None` back means the packet
+/// held nothing else, so the layer needs none.
+pub fn write(xmp: Option<&str>, t: Option<&Target>) -> Option<String> {
+    let mut x = xmp.unwrap_or("").to_string();
+    while let Some((a, b)) = our_element(&x) {
+        // The line our element sat on goes with it.
+        let a = x[..a].rfind('\n').filter(|nl| x[nl + 1..a].trim().is_empty()).map_or(a, |nl| nl + 1);
+        let b = if x[b..].starts_with('\n') { b + 1 } else { b };
+        x.replace_range(a..b, "");
+    }
+    let element = t.map(|t| {
+        format!("  <rdf:Description rdf:about=\"\" xmlns:{PREFIX}=\"{NS}\" {PREFIX}:settings=\"{}\"/>\n", xml_escape(&t.to_json().to_string()))
+    });
+    let empty = format!("{EMPTY_PACKET_OPEN}{EMPTY_PACKET_CLOSE}");
+    if x.trim().is_empty() || x == empty {
+        return element.map(|e| format!("{EMPTY_PACKET_OPEN}{e}{EMPTY_PACKET_CLOSE}"));
+    }
+    if let Some(e) = element {
+        match x.rfind("</rdf:RDF>") {
+            Some(at) => x.insert_str(at, &e),
+            // A packet without an RDF body: keep it and add a body of our own inside it.
+            None => match x.rfind("</x:xmpmeta>") {
+                Some(at) => x.insert_str(at, &format!(" <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n{e} </rdf:RDF>\n")),
+                None => return Some(format!("{EMPTY_PACKET_OPEN}{e}{EMPTY_PACKET_CLOSE}")),
+            },
+        }
+    }
+    Some(x)
+}
+
+// ---------- commands ----------
+
+fn has_doc(s: &Session) -> std::result::Result<(), String> {
+    s.active().map(|_| ()).ok_or_else(|| "no document open".into())
+}
+
+fn has_layer(s: &Session) -> std::result::Result<(), String> {
+    let d = s.active().ok_or("no document open")?;
+    d.active_layer.and_then(|id| d.doc.layer(id)).map(|_| ()).ok_or_else(|| "no active layer".into())
+}
+
+/// Set, change or clear one layer's settings: the fields given replace the stored ones (a layer
+/// without settings starts from the defaults). One history step.
+fn set(s: &mut Session, p: &Value) -> Result<Value> {
+    let m = p.as_object().ok_or_else(|| bad(SET, "expected an object"))?;
+    let id = layer_param(s, p)?;
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let layer = st.doc.layer(id).ok_or(EngineError::NoLayer(id))?;
+    let current = layer.xmp.clone();
+    let before = read(current.as_deref());
+    let clear = m.get("clear").map(|v| v.as_bool().ok_or_else(|| bad(SET, "`clear` must be true or false"))).transpose()?.unwrap_or(false);
+    let after = if clear {
+        None
+    } else {
+        let mut t = before.clone().unwrap_or_default();
+        t.merge(m, SET)?;
+        Some(t)
+    };
+    let changed = before != after;
+    if changed {
+        let packet: Option<Arc<str>> = write(current.as_deref(), after.as_ref()).map(Into::into);
+        s.edit(if clear { "Clear Export Settings" } else { "Export Settings" }, move |doc, _| {
+            doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?.xmp = packet;
+            Ok(())
+        })?;
+        if let Some(st) = s.active_mut() {
+            // Saved settings only; no canvas pixels need recompositing.
+            st.last_damage = Some(photocraft_geom::Rect::EMPTY);
+            st.record_damage();
+        }
+    }
+    Ok(json!({"layer": id.0, "settings": after.map(|t| t.to_json()), "changed": changed}))
+}
+
+/// One row of [`list`]: a layer that has settings, or any group when `groups` is asked for.
+struct Row {
+    id: LayerId,
+    name: String,
+    group: bool,
+    depth: usize,
+    target: Option<Target>,
+}
+
+fn rows(doc: &Document, groups: bool) -> Vec<Row> {
+    doc.walk()
+        .into_iter()
+        .filter_map(|(path, _, l)| {
+            let target = read(l.xmp.as_deref());
+            (target.is_some() || (groups && l.is_group())).then(|| Row {
+                id: l.id,
+                name: l.name.clone(),
+                group: l.is_group(),
+                depth: path.len().saturating_sub(1),
+                target,
+            })
+        })
+        .collect()
+}
+
+/// Every layer with settings (and, with `groups`, every group), top to bottom, with the file each
+/// would write.
+fn list(s: &mut Session, p: &Value) -> Result<Value> {
+    let groups = p.get("groups").and_then(Value::as_bool).unwrap_or(false);
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let doc_name = st.path.clone().unwrap_or_else(|| st.doc.name.clone());
+    let path = st.path.clone();
+    let out: Vec<Value> = rows(&st.doc, groups)
+        .into_iter()
+        .map(|r| {
+            let file = r.target.as_ref().map(|t| {
+                let name = file_name(t, &doc_name, &r.name);
+                match resolve_folder(&t.folder, path.as_deref()) {
+                    Some(dir) => json!(dir.join(&name).to_string_lossy()),
+                    None => json!(name),
+                }
+            });
+            json!({"layer": r.id.0, "name": r.name, "group": r.group, "depth": r.depth, "settings": r.target.map(|t| t.to_json()), "file": file})
+        })
+        .collect();
+    Ok(json!({"layers": out, "saved": path.is_some()}))
+}
+
+/// `id` rendered alone over the whole canvas (visible, its own blend mode ignored), as a
+/// one-layer document the size of the canvas.
+pub fn canvas_document(doc: &Document, id: LayerId) -> Result<Document> {
+    let l = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
+    let mut alone = l.clone();
+    alone.visible = true;
+    alone.blend = if alone.is_group() { BlendMode::PassThrough } else { BlendMode::Normal };
+    alone.clipped = false;
+    let mut tmp = doc.clone();
+    tmp.layers = vec![alone].into();
+    tmp.selection = None;
+    let area = doc.bounds();
+    let buf = photocraft_compose::render(&tmp, area);
+    let fmt = doc.pixel_format();
+    let mut out = Document::new(l.name.clone(), doc.size, doc.mode, doc.depth);
+    out.resolution_dpi = doc.resolution_dpi;
+    out.icc_profile = doc.icc_profile.clone();
+    let mut surf = Surface::new(fmt);
+    let rows: Vec<f32> = buf.px.iter().flat_map(|q| photocraft_raster::from_rgba(&fmt, *q)).collect();
+    surf.write_region(area, &rows);
+    out.layers.push(Layer::new(l.name.clone(), LayerContent::Raster(surf)));
+    Ok(out)
+}
+
+/// Write every enabled target (or the `layers` given, enabled or not). A target that fails is
+/// reported in `errors` and the others are still written.
+fn run(s: &mut Session, p: &Value) -> Result<Value> {
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let doc_name = st.path.clone().unwrap_or_else(|| st.doc.name.clone());
+    let path = st.path.clone();
+    let only: Option<Vec<u64>> = match p.get("layers") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) => Some(a.iter().map(|v| v.as_u64().ok_or_else(|| bad(RUN, "`layers` must be layer ids"))).collect::<Result<_>>()?),
+        Some(_) => return Err(bad(RUN, "`layers` must be an array of layer ids")),
+    };
+    let dry = p.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
+    let picked: Vec<Row> = rows(&st.doc, false)
+        .into_iter()
+        .filter(|r| match &only {
+            Some(ids) => ids.contains(&r.id.0),
+            None => r.target.as_ref().is_some_and(|t| t.enabled),
+        })
+        .collect();
+    if let Some(ids) = &only
+        && let Some(missing) = ids.iter().find(|id| !picked.iter().any(|r| r.id.0 == **id))
+    {
+        return Err(bad(RUN, format!("layer {missing} has no export settings")));
+    }
+    if picked.is_empty() {
+        return Err(bad(RUN, "no layer is marked for export"));
+    }
+    let doc = st.doc.clone();
+    let mut files = Vec::new();
+    let mut errors = Vec::new();
+    for r in picked {
+        let Some(t) = r.target else { continue };
+        let name = file_name(&t, &doc_name, &r.name);
+        let Some(dir) = resolve_folder(&t.folder, path.as_deref()) else {
+            errors.push(json!({"layer": r.id.0, "name": r.name, "error": "save the document first, or choose a full folder path, so the folder can be found"}));
+            continue;
+        };
+        let file = dir.join(&name);
+        let file_str = file.to_string_lossy().to_string();
+        if dry {
+            files.push(json!({"layer": r.id.0, "name": r.name, "path": file_str}));
+            continue;
+        }
+        match write_target(&doc, r.id, &dir, &file_str) {
+            Ok((bytes, warnings)) => files.push(json!({"layer": r.id.0, "name": r.name, "path": file_str, "bytes": bytes, "warnings": warnings})),
+            Err(e) => errors.push(json!({"layer": r.id.0, "name": r.name, "path": file_str, "error": e.to_string()})),
+        }
+    }
+    Ok(json!({"files": files, "errors": errors, "dryRun": dry}))
+}
+
+fn write_target(doc: &Document, id: LayerId, dir: &std::path::Path, file: &str) -> Result<(usize, Value)> {
+    let one = canvas_document(doc, id)?;
+    let out = photocraft_io::export(&one, file, &Default::default()).map_err(|e| EngineError::Other(e.to_string()))?;
+    create_dir(dir)?;
+    crate::file_cmds::write_file(file, &out.bytes)?;
+    Ok((out.bytes.len(), json!(out.warnings)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn create_dir(dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dir).map_err(|e| EngineError::Other(format!("can't create {}: {e}", dir.display())))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn create_dir(_: &std::path::Path) -> Result<()> {
+    Err(EngineError::Other("writing files needs the desktop app".into()))
+}
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        CommandSpec {
+            id: SET,
+            label: "Group Export Settings",
+            menu: &[],
+            shortcut: None,
+            params: r#"{"layer":id?,"enabled":bool?,"name":text?,"folder":text?,"format":"png|tga|tif|jpg|psd"?,"clear":bool=false} → {"layer","settings","changed"} (no layer: the active layer; given fields replace the stored ones, a layer without settings starts from enabled, "{doc}_{layer}", the document's folder, png; name tokens {doc} and {layer}; folder empty = the document's folder, relative = beneath it; kept in the layer's XMP, saved in the PSD)"#,
+            enabled: has_layer,
+            run: set,
+            journal: true,
+        },
+        CommandSpec {
+            id: LIST,
+            label: "Group Export List",
+            menu: &[],
+            shortcut: None,
+            params: r#"{"groups":bool=false} → {"layers":[{"layer","name","group","depth","settings","file"}],"saved"} (layers with export settings, top to bottom; groups: every group too)"#,
+            enabled: has_doc,
+            run: list,
+            journal: false,
+        },
+        CommandSpec {
+            id: RUN,
+            label: "Group Export",
+            menu: &[],
+            shortcut: None,
+            params: r#"{"layers":[id]?,"dryRun":bool=false} → {"files":[{"layer","name","path","bytes"}],"errors":[…]} (no layers: every enabled one; each rendered alone over the full canvas and written to its folder, replacing a file of the same name; a failed layer is reported and the others still written)"#,
+            enabled: has_doc,
+            run,
+            journal: true,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests;

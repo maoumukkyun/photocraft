@@ -89,6 +89,7 @@ mod layer_duplicate_new_document_history_tests;
 mod layer_duplicate_new_document_name_tests;
 #[cfg(test)]
 mod layer_from_background_name_tests;
+pub mod group_export_cmds;
 pub mod layer_label_cmds;
 pub mod layer_list_cmds;
 pub mod layer_mask_props_cmds;
