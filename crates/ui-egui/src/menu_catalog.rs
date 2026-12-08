@@ -799,6 +799,7 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&["Window"], "Clone Source", None, "window.panel.cloneSource"),
     (&["Window"], "Color", Some("F6"), "window.panel.color"),
     (&["Window"], "Glyphs", None, "window.panel.glyphs"),
+    (&["Window"], "Group Export", None, "window.panel.groupExport"),
     (&["Window"], "Gradients", None, "window.panel.gradients"),
     (&["Window"], "Histogram", None, "window.panel.histogram"),
     (&["Window"], "History", None, "window.panel.history"),
