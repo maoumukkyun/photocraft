@@ -3,6 +3,10 @@
 //! come back when the file is opened again. One command writes every marked layer, each
 //! rendered alone over the full canvas, so the files line up pixel for pixel.
 //!
+//! A target either writes its layer as an image, or packs four of the layer's descendants into
+//! the red, green, blue and alpha channels of one texture: each source is rendered alone over
+//! black and its brightness becomes the channel (an ORM or mask texture from separate groups).
+//!
 //! The settings live in one `rdf:Description` of their own (namespace [`NS`]) whose `settings`
 //! attribute holds them as JSON. The rest of the packet is left as it was.
 
@@ -19,6 +23,10 @@ use crate::{EngineError, Result, Session};
 const SET: &str = "layer.groupExport.set";
 const LIST: &str = "layer.groupExport.list";
 const RUN: &str = "file.export.groupExport";
+const RUN_SELECTED: &str = "file.export.groupExportSelected";
+
+/// The channel names, in pixel order.
+pub const CHANNELS: [&str; 4] = ["r", "g", "b", "a"];
 
 /// The namespace of the settings' description. Not a fetchable URL: only a name.
 pub const NS: &str = "urn:photocraft:group-export:1";
@@ -47,17 +55,25 @@ pub struct Target {
     pub folder: String,
     /// The extension of one of [`FORMATS`].
     pub format: String,
+    /// Channel packing: for each of R, G, B and A, the name of the descendant layer whose
+    /// brightness fills it (empty: 0 for colour, opaque for alpha). `None` writes the layer as
+    /// an image.
+    pub channels: Option<[String; 4]>,
 }
 
 impl Default for Target {
     fn default() -> Self {
-        Target { enabled: true, name: DEFAULT_NAME.into(), folder: String::new(), format: "png".into() }
+        Target { enabled: true, name: DEFAULT_NAME.into(), folder: String::new(), format: "png".into(), channels: None }
     }
 }
 
 impl Target {
     pub fn to_json(&self) -> Value {
-        json!({"enabled": self.enabled, "name": self.name, "folder": self.folder, "format": self.format})
+        let mut v = json!({"enabled": self.enabled, "name": self.name, "folder": self.folder, "format": self.format});
+        if let Some(c) = &self.channels {
+            v["channels"] = json!({"r": c[0], "g": c[1], "b": c[2], "a": c[3]});
+        }
+        v
     }
 
     /// Settings from JSON, any missing field taking its default; an unknown format is refused.
@@ -92,6 +108,27 @@ impl Target {
                 return Err(bad(cmd, format!("`format` must be one of {}", all.join(", "))));
             }
             self.format = f;
+        }
+        match p.get("channels") {
+            None => {}
+            // null or false: back to writing the layer as an image.
+            Some(Value::Null | Value::Bool(false)) => self.channels = None,
+            Some(Value::Bool(true)) => {
+                self.channels.get_or_insert_with(Default::default);
+            }
+            Some(Value::Object(m)) => {
+                let mut c = self.channels.clone().unwrap_or_default();
+                for (k, v) in m {
+                    let i = CHANNELS.iter().position(|n| n == k).ok_or_else(|| bad(cmd, format!("`channels` keys are r, g, b and a, not `{k}`")))?;
+                    c[i] = match v {
+                        Value::Null => String::new(),
+                        Value::String(name) => name.trim().to_string(),
+                        _ => return Err(bad(cmd, format!("`channels.{k}` must be a layer name or null"))),
+                    };
+                }
+                self.channels = Some(c);
+            }
+            Some(_) => return Err(bad(cmd, "`channels` must be {\"r\",\"g\",\"b\",\"a\"} layer names, true, or null")),
         }
         Ok(())
     }
@@ -320,9 +357,9 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"layers": out, "saved": path.is_some()}))
 }
 
-/// `id` rendered alone over the whole canvas (visible, its own blend mode ignored), as a
-/// one-layer document the size of the canvas.
-pub fn canvas_document(doc: &Document, id: LayerId) -> Result<Document> {
+/// `id` rendered alone over the whole canvas (visible, its own blend mode ignored): straight
+/// RGBA, row by row.
+fn render_alone(doc: &Document, id: LayerId) -> Result<Vec<[f32; 4]>> {
     let l = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
     let mut alone = l.clone();
     alone.visible = true;
@@ -331,17 +368,75 @@ pub fn canvas_document(doc: &Document, id: LayerId) -> Result<Document> {
     let mut tmp = doc.clone();
     tmp.layers = vec![alone].into();
     tmp.selection = None;
-    let area = doc.bounds();
-    let buf = photocraft_compose::render(&tmp, area);
-    let fmt = doc.pixel_format();
-    let mut out = Document::new(l.name.clone(), doc.size, doc.mode, doc.depth);
+    Ok(photocraft_compose::render(&tmp, doc.bounds()).px.to_vec())
+}
+
+/// A one-layer document the size of `doc`'s canvas holding `px`, an RGBA document for an RGB
+/// source (so packed channels are written in colour whatever the source's mode).
+fn document_of(doc: &Document, name: &str, px: &[[f32; 4]], rgb: bool) -> Document {
+    let mode = if rgb { photocraft_color::ColorMode::Rgb } else { doc.mode };
+    let mut out = Document::new(name.to_string(), doc.size, mode, doc.depth);
     out.resolution_dpi = doc.resolution_dpi;
-    out.icc_profile = doc.icc_profile.clone();
+    if !rgb {
+        out.icc_profile = doc.icc_profile.clone();
+    }
+    let fmt = out.pixel_format();
     let mut surf = Surface::new(fmt);
-    let rows: Vec<f32> = buf.px.iter().flat_map(|q| photocraft_raster::from_rgba(&fmt, *q)).collect();
-    surf.write_region(area, &rows);
-    out.layers.push(Layer::new(l.name.clone(), LayerContent::Raster(surf)));
-    Ok(out)
+    let rows: Vec<f32> = px.iter().flat_map(|q| photocraft_raster::from_rgba(&fmt, *q)).collect();
+    surf.write_region(doc.bounds(), &rows);
+    out.layers.push(Layer::new(name.to_string(), LayerContent::Raster(surf)));
+    out
+}
+
+/// `id` rendered alone over the whole canvas (visible, its own blend mode ignored), as a
+/// one-layer document the size of the canvas.
+pub fn canvas_document(doc: &Document, id: LayerId) -> Result<Document> {
+    let name = doc.layer(id).ok_or(EngineError::NoLayer(id))?.name.clone();
+    Ok(document_of(doc, &name, &render_alone(doc, id)?, false))
+}
+
+/// The first layer named `name` inside `parent` (any depth, top to bottom).
+fn descendant(doc: &Document, parent: LayerId, name: &str) -> Option<LayerId> {
+    let walk = doc.walk();
+    let (root, _, _) = walk.iter().find(|(_, _, l)| l.id == parent)?;
+    walk.iter().find(|(path, _, l)| path.len() > root.len() && path.starts_with(root) && l.name == name).map(|(_, _, l)| l.id)
+}
+
+/// The names of `parent`'s descendants, top to bottom, for choosing a channel's source.
+pub fn descendant_names(doc: &Document, parent: LayerId) -> Vec<String> {
+    let walk = doc.walk();
+    let Some((root, _, _)) = walk.iter().find(|(_, _, l)| l.id == parent) else { return Vec::new() };
+    let mut names: Vec<String> = Vec::new();
+    for (path, _, l) in &walk {
+        if path.len() > root.len() && path.starts_with(root) && !names.contains(&l.name) {
+            names.push(l.name.clone());
+        }
+    }
+    names
+}
+
+/// Brightness of a straight RGBA pixel composited over black (Rec. 709 weights).
+fn brightness(p: [f32; 4]) -> f32 {
+    ((0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]) * p[3]).clamp(0.0, 1.0)
+}
+
+/// The packed texture of target `id`: each channel the brightness of its source, or 0 (alpha:
+/// opaque) without one. A source name that matches no layer inside the target is an error.
+pub fn packed_document(doc: &Document, id: LayerId, channels: &[String; 4]) -> Result<Document> {
+    let name = doc.layer(id).ok_or(EngineError::NoLayer(id))?.name.clone();
+    let n = doc.size.width as usize * doc.size.height as usize;
+    let mut px = vec![[0.0, 0.0, 0.0, 1.0]; n];
+    for (i, source) in channels.iter().enumerate() {
+        if source.is_empty() {
+            continue;
+        }
+        let sid = descendant(doc, id, source)
+            .ok_or_else(|| EngineError::Other(format!("channel {}: no layer named \"{source}\" inside \"{name}\"", CHANNELS[i].to_uppercase())))?;
+        for (p, q) in px.iter_mut().zip(render_alone(doc, sid)?) {
+            p[i] = brightness(q);
+        }
+    }
+    Ok(document_of(doc, &name, &px, true))
 }
 
 /// Write every enabled target (or the `layers` given, enabled or not). A target that fails is
@@ -387,7 +482,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             files.push(json!({"layer": r.id.0, "name": r.name, "path": file_str}));
             continue;
         }
-        match write_target(&doc, r.id, &dir, &file_str) {
+        match write_target(&doc, r.id, &t, &dir, &file_str) {
             Ok((bytes, warnings)) => files.push(json!({"layer": r.id.0, "name": r.name, "path": file_str, "bytes": bytes, "warnings": warnings})),
             Err(e) => errors.push(json!({"layer": r.id.0, "name": r.name, "path": file_str, "error": e.to_string()})),
         }
@@ -395,8 +490,37 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"files": files, "errors": errors, "dryRun": dry}))
 }
 
-fn write_target(doc: &Document, id: LayerId, dir: &std::path::Path, file: &str) -> Result<(usize, Value)> {
-    let one = canvas_document(doc, id)?;
+/// Export the targets the selection is in: every selected layer that is a target, and the
+/// nearest target enclosing the active layer.
+fn run_selected(s: &mut Session, p: &Value) -> Result<Value> {
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let walk = st.doc.walk();
+    let is_target = |id: LayerId| st.doc.layer(id).is_some_and(|l| read(l.xmp.as_deref()).is_some());
+    let mut ids: Vec<u64> = st.selected_layers().iter().copied().filter(|id| is_target(*id)).map(|id| id.0).collect();
+    if let Some(active) = st.active_layer
+        && let Some((path, _, _)) = walk.iter().find(|(_, _, l)| l.id == active)
+    {
+        // The active layer itself or its nearest enclosing target.
+        let nearest = (0..=path.len()).rev().find_map(|n| walk.iter().find(|(q, _, l)| q.as_slice() == &path[..n] && is_target(l.id)).map(|(_, _, l)| l.id));
+        if let Some(id) = nearest
+            && !ids.contains(&id.0)
+        {
+            ids.push(id.0);
+        }
+    }
+    if ids.is_empty() {
+        return Err(bad(RUN_SELECTED, "the selected layers are not in a group marked for export"));
+    }
+    let mut q = p.as_object().cloned().unwrap_or_default();
+    q.insert("layers".into(), json!(ids));
+    run(s, &Value::Object(q))
+}
+
+fn write_target(doc: &Document, id: LayerId, t: &Target, dir: &std::path::Path, file: &str) -> Result<(usize, Value)> {
+    let one = match &t.channels {
+        Some(c) => packed_document(doc, id, c)?,
+        None => canvas_document(doc, id)?,
+    };
     let out = photocraft_io::export(&one, file, &Default::default()).map_err(|e| EngineError::Other(e.to_string()))?;
     create_dir(dir)?;
     crate::file_cmds::write_file(file, &out.bytes)?;
@@ -420,7 +544,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Group Export Settings",
             menu: &[],
             shortcut: None,
-            params: r#"{"layer":id?,"enabled":bool?,"name":text?,"folder":text?,"format":"png|tga|tif|jpg|psd"?,"clear":bool=false} → {"layer","settings","changed"} (no layer: the active layer; given fields replace the stored ones, a layer without settings starts from enabled, "{doc}_{layer}", the document's folder, png; name tokens {doc} and {layer}; folder empty = the document's folder, relative = beneath it; kept in the layer's XMP, saved in the PSD)"#,
+            params: r#"{"layer":id?,"enabled":bool?,"name":text?,"folder":text?,"format":"png|tga|tif|jpg|psd"?,"channels":{"r":name|null,"g":…,"b":…,"a":…}|true|null?,"clear":bool=false} → {"layer","settings","changed"} (no layer: the active layer; given fields replace the stored ones, a layer without settings starts from enabled, "{doc}_{layer}", the document's folder, png; name tokens {doc} and {layer}; folder empty = the document's folder, relative = beneath it; kept in the layer's XMP, saved in the PSD)"#,
             enabled: has_layer,
             run: set,
             journal: true,
@@ -437,12 +561,22 @@ pub fn specs() -> Vec<CommandSpec> {
         },
         CommandSpec {
             id: RUN,
-            label: "Group Export",
-            menu: &[],
+            label: "Export Groups",
+            menu: &["File", "Export"],
             shortcut: None,
             params: r#"{"layers":[id]?,"dryRun":bool=false} → {"files":[{"layer","name","path","bytes"}],"errors":[…]} (no layers: every enabled one; each rendered alone over the full canvas and written to its folder, replacing a file of the same name; a failed layer is reported and the others still written)"#,
             enabled: has_doc,
             run,
+            journal: true,
+        },
+        CommandSpec {
+            id: RUN_SELECTED,
+            label: "Export Selected Group",
+            menu: &["File", "Export"],
+            shortcut: None,
+            params: r#"{"dryRun":bool=false} → as file.export.groupExport (the selected layers that are marked for export, and the marked group the active layer is in)"#,
+            enabled: has_layer,
+            run: run_selected,
             journal: true,
         },
     ]

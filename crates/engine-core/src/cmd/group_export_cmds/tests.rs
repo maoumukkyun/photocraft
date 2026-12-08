@@ -36,7 +36,7 @@ fn two_groups(s: &mut Session) -> (LayerId, LayerId) {
 
 #[test]
 fn settings_keep_another_apps_xmp_and_come_out_as_they_went_in() {
-    let t = Target { enabled: false, name: "T_{doc} & 'q'".into(), folder: "Tex/Out".into(), format: "tga".into() };
+    let t = Target { enabled: false, name: "T_{doc} & 'q'".into(), folder: "Tex/Out".into(), format: "tga".into(), channels: Some(["AO".into(), String::new(), "R & \"x\"".into(), String::new()]) };
     let x = write(Some(FOREIGN), Some(&t)).unwrap();
     assert_eq!(read(Some(&x)), Some(t.clone()));
     assert!(x.contains("<app:arc>120</app:arc>"), "{x}");
@@ -138,4 +138,70 @@ fn file_names_take_the_format_extension_once() {
     assert_eq!(file_name(&t("photo.jpeg", "jpg"), "x.psd", "l"), "photo.jpeg");
     assert!(resolve_folder("Textures", None).is_none());
     assert!(resolve_folder("D:\\Exports", None).is_some(), "a Windows drive path is absolute everywhere");
+}
+
+/// A group "ORM" holding "AO" (white everywhere) and "Rough" (50 % gray on the left half only).
+fn orm(s: &mut Session) -> LayerId {
+    s.execute("file.new", json!({"width": 8, "height": 4, "depth": 8, "mode": "rgb", "background": "transparent"})).unwrap();
+    let fmt = s.active().unwrap().doc.pixel_format();
+    let filled = |name: &str, rect: photocraft_geom::Rect, rgba: [f32; 4]| {
+        let mut l = Layer::raster(name, fmt);
+        let data: Vec<f32> = (0..rect.width() * rect.height()).flat_map(|_| photocraft_raster::from_rgba(&fmt, rgba)).collect();
+        l.surface_mut().unwrap().write_region(rect, &data);
+        l
+    };
+    let ao = Layer::group("AO", vec![filled("white", photocraft_geom::Rect::new(0, 0, 8, 4), [1.0; 4])]);
+    let rough = filled("Rough", photocraft_geom::Rect::new(0, 0, 4, 4), [0.5, 0.5, 0.5, 1.0]);
+    let g = Layer::group("ORM", vec![rough, ao]);
+    let id = g.id;
+    s.edit("setup", move |doc, _| {
+        doc.layers = vec![g].into();
+        Ok(())
+    })
+    .unwrap();
+    id
+}
+
+#[test]
+fn channel_packing_puts_each_source_in_its_channel() {
+    let dir = temp_dir("pack");
+    let mut s = crate::session();
+    let id = orm(&mut s);
+    s.active_mut().unwrap().path = Some(dir.join("rock.psd").to_string_lossy().into());
+    s.execute(SET, json!({"layer": id.0, "name": "T_{doc}_ORM", "channels": {"r": "AO", "g": "Rough"}})).unwrap();
+    let r = s.execute(RUN, json!({})).unwrap();
+    assert_eq!(r["errors"], json!([]));
+    let path = dir.join("T_rock_ORM.png");
+    let out = photocraft_io::import(&path.to_string_lossy(), &std::fs::read(&path).unwrap()).unwrap().document;
+    let flat = photocraft_compose::render(&out, out.bounds());
+    let (left, right) = (flat.px[0], flat.px[7]);
+    assert!(left[0] > 0.99 && right[0] > 0.99, "R is AO everywhere: {left:?} {right:?}");
+    assert!((left[1] - 0.5).abs() < 0.02 && right[1] < 0.01, "G is Rough where it is painted: {left:?} {right:?}");
+    assert!(left[2] < 0.01 && left[3] > 0.99, "an empty B is 0 and an empty A opaque: {left:?}");
+    // A source that isn't in the group is reported, and nothing is written for it.
+    s.execute(SET, json!({"layer": id.0, "channels": {"b": "Metal"}})).unwrap();
+    let r = s.execute(RUN, json!({})).unwrap();
+    assert!(r["errors"][0]["error"].as_str().unwrap().contains("Metal"), "{r}");
+    // Back to an image.
+    let r = s.execute(SET, json!({"layer": id.0, "channels": null})).unwrap();
+    assert!(r["settings"].get("channels").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn export_selected_finds_the_marked_group_around_the_active_layer() {
+    let mut s = crate::session();
+    let (a, b) = two_groups(&mut s);
+    s.active_mut().unwrap().path = Some(std::env::temp_dir().join("rock.psd").to_string_lossy().into());
+    s.execute(SET, json!({"layer": a.0})).unwrap();
+    s.execute(SET, json!({"layer": b.0})).unwrap();
+    let inner = match &s.active().unwrap().doc.layer(a).unwrap().content {
+        LayerContent::Group(g) => g.children[0].id,
+        _ => unreachable!(),
+    };
+    s.execute("layer.select", json!({"layer": inner.0})).unwrap();
+    let r = s.execute(RUN_SELECTED, json!({"dryRun": true})).unwrap();
+    let files = r["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["layer"], a.0);
 }

@@ -30,6 +30,8 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&["File", "Export"], "Artboards to PDF…", None, "file.export.artboardsToPdf"),
     (&["File", "Export"], "Layers to Files…", None, "file.export.layersToFiles"),
     (&["File", "Export"], "Layer Comps to Files…", None, "file.export.layerCompsToFiles"),
+    (&["File", "Export"], "Export Groups", None, "file.export.groupExport"),
+    (&["File", "Export"], "Export Selected Group", None, "file.export.groupExportSelected"),
     (&["File", "Export"], "---", None, "---"),
     (&["File", "Export"], "Color Lookup Tables…", None, "file.export.colorLookupTables"),
     (&["File", "Export"], "Data Sets as Files…", None, "file.export.dataSetsAsFiles"),

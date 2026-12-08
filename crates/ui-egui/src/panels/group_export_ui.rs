@@ -1,6 +1,7 @@
-//! The Group Export panel: every group of the active document with a box that marks it for
-//! export, and for a marked group its file name, format and folder, an Export button and a
-//! button that forgets its settings. Export All writes every marked group in one go.
+//! The Group Export panel: the layers (usually groups) marked for export, each with its file
+//! name, format, folder and either image or channel-packed output, plus buttons to add the
+//! selected group or any group, to remove a target, to export, and fields for the hotkeys of
+//! Export Groups and Export Selected Group.
 //!
 //! The settings are the layer's (`layer.groupExport.set`), so they are saved in the PSD and
 //! undo like any edit; the panel only reads the document and runs the commands.
@@ -21,42 +22,50 @@ use serde_json::{Value, json};
 use crate::PhotocraftApp;
 
 const SET: &str = "layer.groupExport.set";
-const RUN: &str = "file.export.groupExport";
+pub(crate) const RUN: &str = "file.export.groupExport";
+pub(crate) const RUN_SELECTED: &str = "file.export.groupExportSelected";
 
-/// One group as the panel shows it.
+/// One export target as the panel shows it.
 struct Shown {
     id: u64,
     name: String,
-    depth: usize,
-    target: Option<Target>,
+    target: Target,
     /// Where the file goes, or why it can't be found yet.
     file: String,
+    /// The names a packed channel can take its pixels from.
+    sources: Vec<String>,
 }
 
-fn shown(app: &PhotocraftApp) -> Option<(Vec<Shown>, Option<String>)> {
+struct Facts {
+    targets: Vec<Shown>,
+    /// Groups not yet marked, for the Add menu: (id, indented name).
+    unmarked: Vec<(u64, String)>,
+    /// The active layer, when it isn't a target yet.
+    addable: Option<u64>,
+    doc_path: Option<String>,
+}
+
+fn facts(app: &PhotocraftApp) -> Option<Facts> {
     let st = app.session.active()?;
     let doc_name = st.path.clone().unwrap_or_else(|| st.doc.name.clone());
-    let rows = st
-        .doc
-        .walk()
-        .into_iter()
-        .filter(|(_, _, l)| l.is_group() || l.xmp.is_some())
-        .filter_map(|(path, _, l)| {
-            let target = gx::read(l.xmp.as_deref());
-            if !l.is_group() && target.is_none() {
-                return None;
-            }
-            let file = target.as_ref().map_or_else(String::new, |t| {
-                let name = gx::file_name(t, &doc_name, &l.name);
-                match gx::resolve_folder(&t.folder, st.path.as_deref()) {
+    let mut targets = Vec::new();
+    let mut unmarked = Vec::new();
+    for (path, _, l) in st.doc.walk() {
+        match gx::read(l.xmp.as_deref()) {
+            Some(t) => {
+                let name = gx::file_name(&t, &doc_name, &l.name);
+                let file = match gx::resolve_folder(&t.folder, st.path.as_deref()) {
                     Some(dir) => dir.join(name).to_string_lossy().into_owned(),
                     None => format!("{name} — {}", tl!("save the document first, or choose a folder")),
-                }
-            });
-            Some(Shown { id: l.id.0, name: l.name.clone(), depth: path.len().saturating_sub(1), target, file })
-        })
-        .collect();
-    Some((rows, st.path.clone()))
+                };
+                targets.push(Shown { id: l.id.0, name: l.name.clone(), file, sources: gx::descendant_names(&st.doc, l.id), target: t });
+            }
+            None if l.is_group() => unmarked.push((l.id.0, format!("{}{}", "  ".repeat(path.len().saturating_sub(1)), l.name))),
+            None => {}
+        }
+    }
+    let addable = st.active_layer.filter(|id| !targets.iter().any(|t| t.id == id.0)).map(|id| id.0);
+    Some(Facts { targets, unmarked, addable, doc_path: st.path.clone() })
 }
 
 /// `picked` written beneath the document's folder when it is inside it, so the PSD and its
@@ -69,9 +78,10 @@ fn relative_to_document(picked: &str, doc_path: Option<&str>) -> String {
     }
 }
 
-/// Run an export and say what it wrote in the status bar.
-fn export(app: &mut PhotocraftApp, params: Value) {
-    let Ok(r) = app.run(RUN, params) else { return };
+/// Run an export command and say what it wrote in the status bar. The menu items and their
+/// hotkeys come here too, so a key press reports like the panel's buttons.
+pub(crate) fn export(app: &mut PhotocraftApp, id: &str, params: Value) -> Result<Value, String> {
+    let r = app.run(id, params)?;
     let written = r["files"].as_array().map_or(0, Vec::len);
     let failed: Vec<String> = r["errors"]
         .as_array()
@@ -86,96 +96,175 @@ fn export(app: &mut PhotocraftApp, params: Value) {
         app.ui.status = format!("{} {}", tl!("Exported {n} file(s); failed:").replace("{n}", &written.to_string()), failed.join("; "));
         app.ui.status_error = true;
     }
+    Ok(r)
+}
+
+/// A hotkey as typed (`Ctrl+Shift+E`) in the notation shortcuts are kept in, where `Cmd` is
+/// Ctrl on Windows and Linux.
+fn stored_hotkey(typed: &str) -> String {
+    let typed = typed.trim();
+    if cfg!(target_os = "macos") {
+        return typed.to_string();
+    }
+    typed.split('+').map(|p| if p.trim().eq_ignore_ascii_case("ctrl") || p.trim().eq_ignore_ascii_case("control") { "Cmd" } else { p.trim() }).collect::<Vec<_>>().join("+")
+}
+
+fn hotkey_row(app: &mut PhotocraftApp, ui: &mut egui::Ui, label: &str, command: &str) {
+    let current = crate::input::shortcuts::shortcut_label(app, command).unwrap_or_default();
+    let field = TextField::new(Label::from(label.to_string()), Bind::given(current.clone()))
+        .placeholder(Label::from(tl!("e.g. Ctrl+Shift+E")))
+        .id_salt(("hotkey", command))
+        .show(ui);
+    for event in field.events.iter() {
+        if let Some(value) = event.landed()
+            && *value != current
+        {
+            let key = stored_hotkey(value);
+            match app.run("edit.keyboardShortcuts", json!({"set": {command: key}})) {
+                Ok(_) => {
+                    app.ui.status = if key.is_empty() { tl!("Hotkey removed").to_string() } else { format!("{} {}", tl!("Hotkey set:"), value.trim()) };
+                    app.ui.status_error = false;
+                }
+                Err(e) => {
+                    app.ui.status = e;
+                    app.ui.status_error = true;
+                }
+            }
+        }
+    }
+}
+
+fn target_block(app: &mut PhotocraftApp, ui: &mut egui::Ui, row: &Shown, formats: &[Entry<&'static str>], doc_path: Option<&String>) {
+    let id = row.id;
+    let t = &row.target;
+    Row::new().show(ui, |ui, _| {
+        let out = Checkbox::new(Bind::given(t.enabled)).label(row.name.clone()).show(ui);
+        if let Some(on) = out.value().copied()
+            && on != t.enabled
+        {
+            let _ = app.run(SET, json!({"layer": id, "enabled": on}));
+        }
+        if IconButton::new(IconId::new("trash")).label(Label::from(tl!("Remove from export"))).show(ui).clicked() {
+            let _ = app.run(SET, json!({"layer": id, "clear": true}));
+        }
+    });
+    let name = TextField::new(Label::from(tl!("File name")), Bind::given(t.name.clone())).placeholder(Label::from(gx::DEFAULT_NAME)).id_salt("name").show(ui);
+    for event in name.events.iter() {
+        if let Some(value) = event.landed()
+            && *value != t.name
+        {
+            let _ = app.run(SET, json!({"layer": id, "name": value}));
+        }
+    }
+    Row::new().show(ui, |ui, _| {
+        let current = gx::FORMATS.iter().map(|(ext, _)| *ext).find(|ext| *ext == t.format).unwrap_or("png");
+        let picked = Select::new(tl!("Format").to_string(), Bind::given(current), formats).id_salt("format").show(ui);
+        if let Some(f) = picked.value().copied()
+            && f != current
+        {
+            let _ = app.run(SET, json!({"layer": id, "format": f}));
+        }
+        let modes = [Entry::new(false, tl!("Image").to_string()), Entry::new(true, tl!("Channel pack (RGBA)").to_string())];
+        let packed = t.channels.is_some();
+        let picked = Select::new(tl!("Output").to_string(), Bind::given(packed), &modes).id_salt("mode").show(ui);
+        if let Some(p) = picked.value().copied()
+            && p != packed
+        {
+            let _ = app.run(SET, json!({"layer": id, "channels": if p { json!(true) } else { Value::Null }}));
+        }
+    });
+    if let Some(channels) = &t.channels {
+        let mut entries = vec![Entry::new(String::new(), tl!("(none)").to_string())];
+        entries.extend(row.sources.iter().map(|n| Entry::new(n.clone(), n.clone())));
+        for (i, key) in gx::CHANNELS.iter().enumerate() {
+            let current = channels[i].clone();
+            let missing = !current.is_empty() && !row.sources.contains(&current);
+            let mut shown = entries.clone();
+            if missing {
+                shown.push(Entry::new(current.clone(), format!("{current} ({})", tl!("missing"))));
+            }
+            let label = key.to_uppercase();
+            let picked = Select::new(label.clone(), Bind::given(current.clone()), &shown).id_salt(("channel", i)).show(ui);
+            if let Some(v) = picked.value().cloned()
+                && v != current
+            {
+                let _ = app.run(SET, json!({"layer": id, "channels": {*key: v}}));
+            }
+        }
+        Text::new(Label::from(tl!("Each channel takes the brightness of its layer over black; none = 0 (A: opaque)."))).role(TypeRole::Caption).show(ui);
+    }
+    Row::new().show(ui, |ui, _| {
+        let folder = TextField::new(Label::from(tl!("Folder")), Bind::given(t.folder.clone()))
+            .placeholder(Label::from(tl!("Same folder as the document")))
+            .id_salt("folder")
+            .show(ui);
+        for event in folder.events.iter() {
+            if let Some(value) = event.landed()
+                && *value != t.folder
+            {
+                let _ = app.run(SET, json!({"layer": id, "folder": value}));
+            }
+        }
+        if IconButton::new(IconId::new("folder_open")).label(Label::from(tl!("Choose Folder…"))).show(ui).clicked() {
+            let doc_path = doc_path.cloned();
+            let _ = app.ask_folder(move |app, picked| {
+                let folder = relative_to_document(&picked, doc_path.as_deref());
+                app.run(SET, json!({"layer": id, "folder": folder}))
+            });
+        }
+    });
+    Text::new(Label::from(row.file.clone())).role(TypeRole::Caption).show(ui);
+    if Button::new(tl!("Export")).show(ui).clicked() {
+        let _ = export(app, RUN, json!({"layers": [id]}));
+    }
 }
 
 pub(crate) fn panel(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    let Some((rows, doc_path)) = shown(app) else {
+    let Some(f) = facts(app) else {
         Text::new(Label::from(tl!("Open a document to export its groups"))).role(TypeRole::Caption).show(ui);
         return;
     };
-    if rows.is_empty() {
-        Text::new(Label::from(tl!("This document has no groups. Group layers to export them as files."))).role(TypeRole::Caption).show(ui);
-        return;
+    // Adding: the selected layer, or any group from the menu.
+    Row::new().show(ui, |ui, _| {
+        if Button::new(tl!("Add Selected")).enabled(f.addable.is_some()).show(ui).clicked()
+            && let Some(id) = f.addable
+        {
+            let _ = app.run(SET, json!({"layer": id, "enabled": true}));
+        }
+        if !f.unmarked.is_empty() {
+            let mut entries = vec![Entry::new(0u64, tl!("Add group…").to_string())];
+            entries.extend(f.unmarked.iter().map(|(id, name)| Entry::new(*id, name.clone())));
+            let picked = Select::new(tl!("Add group").to_string(), Bind::given(0u64), &entries).id_salt("add-group").show(ui);
+            if let Some(id) = picked.value().copied()
+                && id != 0
+            {
+                let _ = app.run(SET, json!({"layer": id, "enabled": true}));
+            }
+        }
+    });
+    ui.separator();
+    if f.targets.is_empty() {
+        Text::new(Label::from(tl!("No groups to export yet. Select a group and press Add Selected, or pick one from Add group."))).role(TypeRole::Caption).show(ui);
     }
     let formats: Vec<Entry<&'static str>> = gx::FORMATS.iter().map(|(ext, label)| Entry::new(*ext, (*label).to_string())).collect();
-    let any_enabled = rows.iter().any(|r| r.target.as_ref().is_some_and(|t| t.enabled));
-    for row in &rows {
-        let id = row.id;
-        ui.push_id(("group-export", id), |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(row.depth as f32 * 12.0);
-                let marked = row.target.as_ref().is_some_and(|t| t.enabled);
-                let out = Checkbox::new(Bind::given(marked)).label(row.name.clone()).show(ui);
-                if let Some(on) = out.value().copied()
-                    && on != marked
-                {
-                    let _ = app.run(SET, json!({"layer": id, "enabled": on}));
-                }
-            });
-            let Some(t) = row.target.clone() else { return };
-            ui.indent("settings", |ui| {
-                let name = TextField::new(Label::from(tl!("File name")), Bind::given(t.name.clone()))
-                    .placeholder(Label::from(gx::DEFAULT_NAME))
-                    .id_salt("name")
-                    .show(ui);
-                for event in name.events.iter() {
-                    if let Some(value) = event.landed()
-                        && *value != t.name
-                    {
-                        let _ = app.run(SET, json!({"layer": id, "name": value}));
-                    }
-                }
-                Text::new(Label::from(tl!("{doc} = document name, {layer} = group name"))).role(TypeRole::Caption).show(ui);
-                Row::new().show(ui, |ui, _| {
-                    let current = gx::FORMATS.iter().map(|(ext, _)| *ext).find(|ext| *ext == t.format).unwrap_or("png");
-                    let picked = Select::new(tl!("Format").to_string(), Bind::given(current), &formats).id_salt("format").show(ui);
-                    if let Some(f) = picked.value().copied()
-                        && f != current
-                    {
-                        let _ = app.run(SET, json!({"layer": id, "format": f}));
-                    }
-                });
-                Row::new().show(ui, |ui, _| {
-                    let folder = TextField::new(Label::from(tl!("Folder")), Bind::given(t.folder.clone()))
-                        .placeholder(Label::from(tl!("Same folder as the document")))
-                        .id_salt("folder")
-                        .show(ui);
-                    for event in folder.events.iter() {
-                        if let Some(value) = event.landed()
-                            && *value != t.folder
-                        {
-                            let _ = app.run(SET, json!({"layer": id, "folder": value}));
-                        }
-                    }
-                    if IconButton::new(IconId::new("folder_open")).label(Label::from(tl!("Choose Folder…"))).show(ui).clicked() {
-                        let doc_path = doc_path.clone();
-                        let _ = app.ask_folder(move |app, picked| {
-                            let folder = relative_to_document(&picked, doc_path.as_deref());
-                            app.run(SET, json!({"layer": id, "folder": folder}))
-                        });
-                    }
-                });
-                Text::new(Label::from(row.file.clone())).role(TypeRole::Caption).show(ui);
-                Row::new().show(ui, |ui, _| {
-                    if Button::new(tl!("Export")).show(ui).clicked() {
-                        export(app, json!({"layers": [id]}));
-                    }
-                    if IconButton::new(IconId::new("trash")).label(Label::from(tl!("Forget export settings"))).show(ui).clicked() {
-                        let _ = app.run(SET, json!({"layer": id, "clear": true}));
-                    }
-                });
-            });
-            ui.separator();
-        });
+    for row in &f.targets {
+        ui.push_id(("group-export", row.id), |ui| target_block(app, ui, row, &formats, f.doc_path.as_ref()));
+        ui.separator();
     }
+    let any_enabled = f.targets.iter().any(|r| r.target.enabled);
     if Button::new(tl!("Export All")).enabled(any_enabled).show(ui).clicked() {
-        export(app, json!({}));
+        let _ = export(app, RUN, json!({}));
     }
+    ui.separator();
+    Text::new(Label::from(tl!("Hotkeys"))).role(TypeRole::Caption).show(ui);
+    hotkey_row(app, ui, tl!("Export All"), RUN);
+    hotkey_row(app, ui, tl!("Export Selected Group"), RUN_SELECTED);
+    Text::new(Label::from(tl!("Type a key such as Ctrl+Shift+E and press Enter; clear the field to remove it. Edit › Keyboard Shortcuts lists them too."))).role(TypeRole::Caption).show(ui);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::relative_to_document;
+    use super::{relative_to_document, stored_hotkey};
 
     #[test]
     fn a_folder_inside_the_documents_folder_is_kept_relative() {
@@ -185,5 +274,13 @@ mod tests {
         assert_eq!(relative_to_document(inside, Some(doc)), "Textures/Final");
         assert_eq!(relative_to_document(outside, Some(doc)), outside);
         assert_eq!(relative_to_document(inside, None), inside);
+    }
+
+    #[test]
+    fn ctrl_is_the_command_key_outside_macos() {
+        if !cfg!(target_os = "macos") {
+            assert_eq!(stored_hotkey(" ctrl + Shift+E "), "Cmd+Shift+E");
+        }
+        assert_eq!(stored_hotkey(""), "");
     }
 }

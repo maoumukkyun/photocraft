@@ -782,6 +782,7 @@ layer.setLabelColor
 layer.groupExport.set
 layer.groupExport.list
 file.export.groupExport
+file.export.groupExportSelected
 layer.copyCSS
 layer.xmpMetadata
 image.rotation.arbitrary
