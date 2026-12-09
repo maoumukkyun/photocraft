@@ -36,7 +36,7 @@ fn two_groups(s: &mut Session) -> (LayerId, LayerId) {
 
 #[test]
 fn settings_keep_another_apps_xmp_and_come_out_as_they_went_in() {
-    let t = Target { enabled: false, name: "T_{doc} & 'q'".into(), folder: "Tex/Out".into(), format: "tga".into(), channels: Some(["AO".into(), String::new(), "R & \"x\"".into(), String::new()]) };
+    let t = Target { enabled: false, name: "T_{doc} & 'q'".into(), folders: vec!["Tex/Out".into(), "D:\\Unity\\Assets".into()], format: "tga".into(), channels: Some(["AO".into(), String::new(), "R & \"x\"".into(), String::new()]) };
     let x = write(Some(FOREIGN), Some(&t)).unwrap();
     assert_eq!(read(Some(&x)), Some(t.clone()));
     assert!(x.contains("<app:arc>120</app:arc>"), "{x}");
@@ -126,7 +126,7 @@ fn settings_survive_saving_and_reopening_the_psd() {
     let found: Vec<_> = back.walk().into_iter().filter_map(|(_, _, l)| read(l.xmp.as_deref()).map(|t| (l.name.clone(), t))).collect();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, "Albedo");
-    assert_eq!((found[0].1.name.as_str(), found[0].1.folder.as_str(), found[0].1.format.as_str()), ("T_{doc}_D", "Textures", "tga"));
+    assert_eq!((found[0].1.name.as_str(), found[0].1.folders.as_slice(), found[0].1.format.as_str()), ("T_{doc}_D", &["Textures".to_string()][..], "tga"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -204,4 +204,24 @@ fn export_selected_finds_the_marked_group_around_the_active_layer() {
     let files = r["files"].as_array().unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0]["layer"], a.0);
+}
+
+#[test]
+fn every_folder_gets_a_copy_and_old_single_folder_settings_still_read() {
+    let dir = temp_dir("multi");
+    let mut s = crate::session();
+    let (a, _) = two_groups(&mut s);
+    s.active_mut().unwrap().path = Some(dir.join("rock.psd").to_string_lossy().into());
+    let unity = dir.join("unity").join("Assets");
+    s.execute(SET, json!({"layer": a.0, "name": "T_{doc}_D", "folders": ["maya/sourceimages", unity.to_string_lossy()]})).unwrap();
+    let r = s.execute(RUN, json!({})).unwrap();
+    assert_eq!(r["errors"], json!([]));
+    let maya = dir.join("maya").join("sourceimages").join("T_rock_D.png");
+    let unity = unity.join("T_rock_D.png");
+    assert_eq!(std::fs::read(&maya).unwrap(), std::fs::read(&unity).unwrap(), "both folders hold the same file");
+    assert!(s.execute(SET, json!({"layer": a.0, "folders": []})).is_err(), "a target keeps at least one folder");
+    // Settings saved by the first version, with a single `folder`.
+    let old = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:pcgx="urn:photocraft:group-export:1" pcgx:settings="{&quot;enabled&quot;:true,&quot;name&quot;:&quot;x&quot;,&quot;folder&quot;:&quot;Textures&quot;,&quot;format&quot;:&quot;png&quot;}"/></rdf:RDF></x:xmpmeta>"#;
+    assert_eq!(read(Some(old)).unwrap().folders, vec!["Textures".to_string()]);
+    let _ = std::fs::remove_dir_all(&dir);
 }

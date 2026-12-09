@@ -50,9 +50,10 @@ pub struct Target {
     /// The file name, without folder; `{doc}` and `{layer}` are replaced. The extension comes
     /// from [`Target::format`] unless the name already ends in it.
     pub name: String,
-    /// Where the file goes: empty for the document's own folder, relative to the document's
-    /// folder, or absolute.
-    pub folder: String,
+    /// Where the file goes, one copy per folder (a Maya project and a Unity project, say): empty
+    /// for the document's own folder, relative to the document's folder, or absolute. Never
+    /// empty itself.
+    pub folders: Vec<String>,
     /// The extension of one of [`FORMATS`].
     pub format: String,
     /// Channel packing: for each of R, G, B and A, the name of the descendant layer whose
@@ -63,13 +64,13 @@ pub struct Target {
 
 impl Default for Target {
     fn default() -> Self {
-        Target { enabled: true, name: DEFAULT_NAME.into(), folder: String::new(), format: "png".into(), channels: None }
+        Target { enabled: true, name: DEFAULT_NAME.into(), folders: vec![String::new()], format: "png".into(), channels: None }
     }
 }
 
 impl Target {
     pub fn to_json(&self) -> Value {
-        let mut v = json!({"enabled": self.enabled, "name": self.name, "folder": self.folder, "format": self.format});
+        let mut v = json!({"enabled": self.enabled, "name": self.name, "folders": self.folders, "format": self.format});
         if let Some(c) = &self.channels {
             v["channels"] = json!({"r": c[0], "g": c[1], "b": c[2], "a": c[3]});
         }
@@ -93,8 +94,17 @@ impl Target {
             check_name(name).map_err(|e| bad(cmd, e))?;
             self.name = name.to_string();
         }
+        // `folder` (one) is what the first version kept; `folders` replaces the whole list.
         if let Some(v) = p.get("folder") {
-            self.folder = v.as_str().ok_or_else(|| bad(cmd, "`folder` must be text"))?.trim().to_string();
+            self.folders = vec![v.as_str().ok_or_else(|| bad(cmd, "`folder` must be text"))?.trim().to_string()];
+        }
+        if let Some(v) = p.get("folders") {
+            let list = v.as_array().ok_or_else(|| bad(cmd, "`folders` must be a list of folders"))?;
+            let list: Vec<String> = list.iter().map(|f| f.as_str().map(|f| f.trim().to_string()).ok_or_else(|| bad(cmd, "`folders` must be a list of folders"))).collect::<Result<_>>()?;
+            if list.is_empty() {
+                return Err(bad(cmd, "`folders` needs at least one folder (\"\" is the document's own)"));
+            }
+            self.folders = list;
         }
         if let Some(v) = p.get("format") {
             let f = v.as_str().ok_or_else(|| bad(cmd, "`format` must be text"))?.trim().trim_start_matches('.').to_ascii_lowercase();
@@ -344,14 +354,17 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let out: Vec<Value> = rows(&st.doc, groups)
         .into_iter()
         .map(|r| {
-            let file = r.target.as_ref().map(|t| {
+            let files: Vec<Value> = r.target.as_ref().map_or_else(Vec::new, |t| {
                 let name = file_name(t, &doc_name, &r.name);
-                match resolve_folder(&t.folder, path.as_deref()) {
-                    Some(dir) => json!(dir.join(&name).to_string_lossy()),
-                    None => json!(name),
-                }
+                t.folders
+                    .iter()
+                    .map(|f| match resolve_folder(f, path.as_deref()) {
+                        Some(dir) => json!(dir.join(&name).to_string_lossy()),
+                        None => json!(name),
+                    })
+                    .collect()
             });
-            json!({"layer": r.id.0, "name": r.name, "group": r.group, "depth": r.depth, "settings": r.target.map(|t| t.to_json()), "file": file})
+            json!({"layer": r.id.0, "name": r.name, "group": r.group, "depth": r.depth, "settings": r.target.map(|t| t.to_json()), "files": files})
         })
         .collect();
     Ok(json!({"layers": out, "saved": path.is_some()}))
@@ -472,19 +485,27 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     for r in picked {
         let Some(t) = r.target else { continue };
         let name = file_name(&t, &doc_name, &r.name);
-        let Some(dir) = resolve_folder(&t.folder, path.as_deref()) else {
-            errors.push(json!({"layer": r.id.0, "name": r.name, "error": "save the document first, or choose a full folder path, so the folder can be found"}));
-            continue;
-        };
-        let file = dir.join(&name);
-        let file_str = file.to_string_lossy().to_string();
-        if dry {
-            files.push(json!({"layer": r.id.0, "name": r.name, "path": file_str}));
-            continue;
-        }
-        match write_target(&doc, r.id, &t, &dir, &file_str) {
-            Ok((bytes, warnings)) => files.push(json!({"layer": r.id.0, "name": r.name, "path": file_str, "bytes": bytes, "warnings": warnings})),
-            Err(e) => errors.push(json!({"layer": r.id.0, "name": r.name, "path": file_str, "error": e.to_string()})),
+        // Encoded once, written to every folder.
+        let mut encoded: Option<std::result::Result<(Vec<u8>, Value), String>> = None;
+        for folder in &t.folders {
+            let Some(dir) = resolve_folder(folder, path.as_deref()) else {
+                errors.push(json!({"layer": r.id.0, "name": r.name, "folder": folder, "error": "save the document first, or choose a full folder path, so the folder can be found"}));
+                continue;
+            };
+            let file_str = dir.join(&name).to_string_lossy().to_string();
+            if dry {
+                files.push(json!({"layer": r.id.0, "name": r.name, "path": file_str}));
+                continue;
+            }
+            let bytes = encoded.get_or_insert_with(|| encode_target(&doc, r.id, &t, &name).map_err(|e| e.to_string()));
+            let written = match bytes {
+                Ok((bytes, warnings)) => write_bytes(&dir, &file_str, bytes).map(|()| (bytes.len(), warnings.clone())).map_err(|e| e.to_string()),
+                Err(e) => Err(e.clone()),
+            };
+            match written {
+                Ok((n, warnings)) => files.push(json!({"layer": r.id.0, "name": r.name, "path": file_str, "bytes": n, "warnings": warnings})),
+                Err(e) => errors.push(json!({"layer": r.id.0, "name": r.name, "path": file_str, "error": e})),
+            }
         }
     }
     Ok(json!({"files": files, "errors": errors, "dryRun": dry}))
@@ -516,15 +537,19 @@ fn run_selected(s: &mut Session, p: &Value) -> Result<Value> {
     run(s, &Value::Object(q))
 }
 
-fn write_target(doc: &Document, id: LayerId, t: &Target, dir: &std::path::Path, file: &str) -> Result<(usize, Value)> {
+/// The target's file contents (`file` only names the format) and the encoder's warnings.
+fn encode_target(doc: &Document, id: LayerId, t: &Target, file: &str) -> Result<(Vec<u8>, Value)> {
     let one = match &t.channels {
         Some(c) => packed_document(doc, id, c)?,
         None => canvas_document(doc, id)?,
     };
     let out = photocraft_io::export(&one, file, &Default::default()).map_err(|e| EngineError::Other(e.to_string()))?;
+    Ok((out.bytes, json!(out.warnings)))
+}
+
+fn write_bytes(dir: &std::path::Path, file: &str, bytes: &[u8]) -> Result<()> {
     create_dir(dir)?;
-    crate::file_cmds::write_file(file, &out.bytes)?;
-    Ok((out.bytes.len(), json!(out.warnings)))
+    crate::file_cmds::write_file(file, bytes)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -544,7 +569,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Group Export Settings",
             menu: &[],
             shortcut: None,
-            params: r#"{"layer":id?,"enabled":bool?,"name":text?,"folder":text?,"format":"png|tga|tif|jpg|psd"?,"channels":{"r":name|null,"g":…,"b":…,"a":…}|true|null?,"clear":bool=false} → {"layer","settings","changed"} (no layer: the active layer; given fields replace the stored ones, a layer without settings starts from enabled, "{doc}_{layer}", the document's folder, png; name tokens {doc} and {layer}; folder empty = the document's folder, relative = beneath it; kept in the layer's XMP, saved in the PSD)"#,
+            params: r#"{"layer":id?,"enabled":bool?,"name":text?,"folder":text?,"folders":[text]?,"format":"png|tga|tif|jpg|psd"?,"channels":{"r":name|null,"g":…,"b":…,"a":…}|true|null?,"clear":bool=false} → {"layer","settings","changed"} (no layer: the active layer; given fields replace the stored ones, a layer without settings starts from enabled, "{doc}_{layer}", the document's folder, png; name tokens {doc} and {layer}; folder/folders: one file per folder, "" = the document's folder, relative = beneath it; kept in the layer's XMP, saved in the PSD)"#,
             enabled: has_layer,
             run: set,
             journal: true,

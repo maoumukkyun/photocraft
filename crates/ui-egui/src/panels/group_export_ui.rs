@@ -30,8 +30,8 @@ struct Shown {
     id: u64,
     name: String,
     target: Target,
-    /// Where the file goes, or why it can't be found yet.
-    file: String,
+    /// Where each copy goes, or why it can't be found yet, one per folder.
+    files: Vec<String>,
     /// The names a packed channel can take its pixels from.
     sources: Vec<String>,
 }
@@ -54,11 +54,15 @@ fn facts(app: &PhotocraftApp) -> Option<Facts> {
         match gx::read(l.xmp.as_deref()) {
             Some(t) => {
                 let name = gx::file_name(&t, &doc_name, &l.name);
-                let file = match gx::resolve_folder(&t.folder, st.path.as_deref()) {
-                    Some(dir) => dir.join(name).to_string_lossy().into_owned(),
-                    None => format!("{name} — {}", tl!("save the document first, or choose a folder")),
-                };
-                targets.push(Shown { id: l.id.0, name: l.name.clone(), file, sources: gx::descendant_names(&st.doc, l.id), target: t });
+                let files = t
+                    .folders
+                    .iter()
+                    .map(|f| match gx::resolve_folder(f, st.path.as_deref()) {
+                        Some(dir) => dir.join(&name).to_string_lossy().into_owned(),
+                        None => format!("{name} — {}", tl!("save the document first, or choose a folder")),
+                    })
+                    .collect();
+                targets.push(Shown { id: l.id.0, name: l.name.clone(), files, sources: gx::descendant_names(&st.doc, l.id), target: t });
             }
             None if l.is_group() => unmarked.push((l.id.0, format!("{}{}", "  ".repeat(path.len().saturating_sub(1)), l.name))),
             None => {}
@@ -205,27 +209,53 @@ fn target_block(app: &mut PhotocraftApp, ui: &mut egui::Ui, row: &Shown, formats
         }
         Text::new(Label::from(tl!("Each channel takes the brightness of a group inside this one, over black; none = 0 (A: opaque)."))).role(TypeRole::Caption).show(ui);
     }
-    Row::new().show(ui, |ui, _| {
-        let folder = TextField::new(Label::from(tl!("Folder")), Bind::given(t.folder.clone()))
-            .placeholder(Label::from(tl!("Same folder as the document")))
-            .id_salt("folder")
-            .show(ui);
-        for event in folder.events.iter() {
-            if let Some(value) = event.landed()
-                && *value != t.folder
-            {
-                let _ = app.run(SET, json!({"layer": id, "folder": value}));
-            }
-        }
-        if IconButton::new(IconId::new("folder_open")).label(Label::from(tl!("Choose Folder…"))).show(ui).clicked() {
-            let doc_path = doc_path.cloned();
-            let _ = app.ask_folder(move |app, picked| {
-                let folder = relative_to_document(&picked, doc_path.as_deref());
-                app.run(SET, json!({"layer": id, "folder": folder}))
+    Text::new(Label::from(tl!("Folders (one copy in each)"))).role(TypeRole::Caption).show(ui);
+    let count = t.folders.len();
+    for (fi, current) in t.folders.iter().enumerate() {
+        ui.push_id(("folder", fi), |ui| {
+            Row::new().show(ui, |ui, _| {
+                let field = TextField::new(Label::from(format!("{} {}", tl!("Folder"), fi + 1)), Bind::given(current.clone()))
+                    .placeholder(Label::from(tl!("Same folder as the document")))
+                    .id_salt("folder")
+                    .show(ui);
+                for event in field.events.iter() {
+                    if let Some(value) = event.landed()
+                        && value != current
+                    {
+                        let mut list = t.folders.clone();
+                        list[fi] = value.clone();
+                        let _ = app.run(SET, json!({"layer": id, "folders": list}));
+                    }
+                }
+                if IconButton::new(IconId::new("folder_open")).label(Label::from(tl!("Choose Folder…"))).show(ui).clicked() {
+                    let doc_path = doc_path.cloned();
+                    let list = t.folders.clone();
+                    let _ = app.ask_folder(move |app, picked| {
+                        let mut list = list;
+                        list[fi] = relative_to_document(&picked, doc_path.as_deref());
+                        app.run(SET, json!({"layer": id, "folders": list}))
+                    });
+                }
+                if count > 1 && IconButton::new(IconId::new("trash")).label(Label::from(tl!("Remove this folder"))).show(ui).clicked() {
+                    let mut list = t.folders.clone();
+                    list.remove(fi);
+                    let _ = app.run(SET, json!({"layer": id, "folders": list}));
+                }
             });
-        }
-    });
-    Text::new(Label::from(row.file.clone())).role(TypeRole::Caption).show(ui);
+            if let Some(file) = row.files.get(fi) {
+                Text::new(Label::from(file.clone())).role(TypeRole::Caption).show(ui);
+            }
+        });
+    }
+    if Button::new(tl!("Add Folder")).show(ui).clicked() {
+        let doc_path = doc_path.cloned();
+        let list = t.folders.clone();
+        let _ = app.ask_folder(move |app, picked| {
+            let mut list = list;
+            list.push(relative_to_document(&picked, doc_path.as_deref()));
+            app.run(SET, json!({"layer": id, "folders": list}))
+        });
+    }
     if Button::new(tl!("Export")).show(ui).clicked() {
         let _ = export(app, RUN, json!({"layers": [id]}));
     }
