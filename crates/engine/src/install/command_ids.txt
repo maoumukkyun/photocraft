@@ -491,6 +491,7 @@ file.automate.fitImage
 file.automate.conditionalModeChange
 file.automate.batch
 file.scripts.imageProcessor
+file.rawSaveImages
 file.scripts.loadFilesIntoStack
 file.scripts.loadMultipleDicomFiles
 file.scripts.flattenAllLayerEffects
@@ -784,6 +785,8 @@ layer.groupExport.list
 file.export.groupExport
 file.export.groupExportSelected
 layer.copyCSS
+layer.copyShapeAttributes
+layer.pasteShapeAttributes
 layer.xmpMetadata
 image.rotation.arbitrary
 image.mode.indexedColor

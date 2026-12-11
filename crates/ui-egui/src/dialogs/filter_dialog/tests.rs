@@ -158,6 +158,45 @@ fn load_selects_a_working_space_only_when_photoshop_would() {
 }
 
 #[test]
+fn color_settings_reports_profiles_it_installed_without_selecting() {
+    let mut app = new_app();
+    let id = open(&mut app, "edit.colorSettings").unwrap();
+    let previous = field_json(&app, id, "workingRgb");
+
+    for (class, path, description) in [
+        ("input", "scanner.icc", "Scanner RGB"),
+        ("output", "printer.icc", "Printer RGB"),
+        // Classified as RGB by the import result, but it cannot satisfy working RGB validation.
+        ("display", "gray-gamma-2.2", "Unusable display profile"),
+    ] {
+        app.ui.status_error = true;
+        finish_profile_load(&mut app, id, "edit.colorSettings", &json!({"class": class, "colorSpace": "rgb", "path": path, "description": description}));
+        assert_eq!(field_json(&app, id, "workingRgb"), previous);
+        assert!(!app.ui.status_error, "the file was successfully copied");
+        assert_eq!(app.ui.status, format!("Imported {description}. It cannot be selected as a working space in Color Settings."));
+    }
+
+    finish_profile_load(
+        &mut app,
+        id,
+        "edit.colorSettings",
+        &json!({"class": "display", "colorSpace": "rgb", "path": "display-p3", "description": "Display P3"}),
+    );
+    assert_eq!(field_json(&app, id, "workingRgb"), json!("display-p3"));
+    assert_eq!(app.ui.status, "Display P3");
+}
+
+#[test]
+fn proof_setup_still_selects_the_installed_profile() {
+    let mut app = new_app();
+    app.run("file.new", json!({"width": 16, "height": 16})).unwrap();
+    let id = open(&mut app, "view.proofSetup").unwrap();
+    finish_profile_load(&mut app, id, "view.proofSetup", &json!({"class": "input", "colorSpace": "rgb", "path": "scanner.icc", "description": "Scanner RGB"}));
+    assert_eq!(field_json(&app, id, "profile"), json!("scanner.icc"));
+    assert_eq!(app.ui.status, "Scanner RGB");
+}
+
+#[test]
 fn indexed_matte_tool_seeds_use_document_encoded_rgb() {
     use craft::cms::Transform;
 
@@ -1803,10 +1842,15 @@ fn replace_color_localized_color_clusters() {
     set(&mut app, id, "localized", json!(true));
     set(&mut app, id, "range", json!(10));
     set(&mut app, id, "hue", json!(120));
-    let f = params_json(&fields_of(&app, id));
-    assert_eq!((f["localized"].clone(), f["points"].clone()), (json!(true), json!([[2.0, 5.0]])));
-    // The command with the dialog's fields, small range and a hue shift: only near (2, 5).
-    app.run(REPLACE_COLOR, f).unwrap();
+    let fields = fields_of(&app, id);
+    assert_eq!(fields.text(rows::SAMPLE_TOOL), Some("sample"));
+    let params = command_params(REPLACE_COLOR, &fields);
+    assert!(params.get(rows::SAMPLE_TOOL).is_none(), "the armed eyedropper is dialog state");
+    assert_eq!((params["localized"].clone(), params["points"].clone()), (json!(true), json!([[2.0, 5.0]])));
+    // OK applies the localized hue shift only near (2, 5).
+    let before = history(&app);
+    assert!(ok(&mut app, id));
+    assert_eq!(history(&app), before + 1);
     let doc = &app.session.active().unwrap().doc;
     let px = |x: i32| doc.layers[0].surface().unwrap().read_region(photocraft_geom::Rect::new(x, 5, x + 1, 6));
     assert!(px(2)[1] > 0.5, "near the point: shifted to green {:?}", px(2));
